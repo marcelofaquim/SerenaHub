@@ -5,6 +5,7 @@ import tenanRoutes from './routes/tenanRoutes'
 import webhookRoutes from './routes/webhookRoutes';
 import conversationRoutes from './routes/conversationRoutes';
 import './queues/messageWorker';
+import authRoutes from './routes/authRoutes';
 
 dotenv.config();
 
@@ -16,6 +17,7 @@ app.use(cors());
 app.use('/webhook', webhookRoutes);
 app.use('/webhooks/whatsapp', webhookRoutes)
 app.use('/conversations', conversationRoutes);
+app.use('/auth', authRoutes);
 
 //Registro das rotas de tenants
 app.use(tenanRoutes);
