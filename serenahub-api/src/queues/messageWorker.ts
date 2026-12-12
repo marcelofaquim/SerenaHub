@@ -5,20 +5,8 @@ import { redisConnection, OutboundMessageJobData } from './messageQueue';
 const META_GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v22.0';
 
 /**
- * Normaliza números brasileiros (55 + DDD + 9 + 8 dígitos -> 55 + DDD + 8 dígitos)
- * para contornar a indexação legada de JID da Meta Cloud API no Brasil.
- */
-function normalizeBrazilWaId(waId: string): string {
-  const digits = waId.replace(/\D/g, '');
-  if (digits.startsWith('55') && digits.length === 13 && digits[4] === '9') {
-    return `${digits.slice(0, 4)}${digits.slice(5)}`;
-  }
-  return digits;
-}
-
-/**
  * Worker BullMQ responsável por consumir a fila 'outbound-messages',
- * disparar a mensagem via WhatsApp Cloud API (Meta) e atualizar o status no PostgreSQL.
+ * disparar texto ou Template oficial via WhatsApp Cloud API (Meta) e atualizar o status no PostgreSQL.
  */
 export const outboundMessageWorker = new Worker<OutboundMessageJobData>(
   'outbound-messages',
@@ -30,15 +18,40 @@ export const outboundMessageWorker = new Worker<OutboundMessageJobData>(
       phoneNumberId,
       accessToken,
       body,
+      messageType = 'text',
+      templateName = 'hello_world',
+      templateLang = 'en_US',
     } = job.data;
 
-    const recipientWaId = normalizeBrazilWaId(contactWaId);
+    const recipientWaId = contactWaId.replace(/\D/g, '');
 
     console.log(
-      `[WORKER] Processando mensagem #${messageId} (tenant #${tenantId}) para ${recipientWaId} (original: ${contactWaId})...`
+      `[WORKER] Processando mensagem #${messageId} (${messageType}) para ${recipientWaId}...`
     );
 
     const url = `https://graph.facebook.com/${META_GRAPH_VERSION}/${phoneNumberId}/messages`;
+
+    const payload =
+      messageType === 'template'
+        ? {
+            messaging_product: 'whatsapp',
+            to: recipientWaId,
+            type: 'template',
+            template: {
+              name: templateName,
+              language: { code: templateLang },
+            },
+          }
+        : {
+            messaging_product: 'whatsapp',
+            recipient_type: 'individual',
+            to: recipientWaId,
+            type: 'text',
+            text: {
+              preview_url: false,
+              body,
+            },
+          };
 
     const response = await fetch(url, {
       method: 'POST',
@@ -46,16 +59,7 @@ export const outboundMessageWorker = new Worker<OutboundMessageJobData>(
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        messaging_product: 'whatsapp',
-        recipient_type: 'individual',
-        to: recipientWaId,
-        type: 'text',
-        text: {
-          preview_url: false,
-          body,
-        },
-      }),
+      body: JSON.stringify(payload),
     });
 
     const data = (await response.json()) as {

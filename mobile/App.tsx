@@ -225,19 +225,25 @@ const QUICK_EMOJIS = ['😊', '👋', '✅', '📅', '💜', '✨', '🙏', '�
 
 const APPROVED_META_TEMPLATES = [
   {
+    id: 'tpl_hello_world',
+    metaName: 'hello_world',
+    metaLang: 'en_US',
+    title: 'Saudação Inicial Oficial (hello_world)',
+    body: 'Olá {{nome}}! Bem-vindo(a) ao nosso atendimento oficial via SERENA Hub.',
+  },
+  {
     id: 'tpl_confirmacao',
+    metaName: 'hello_world',
+    metaLang: 'en_US',
     title: 'Confirmação de Horário',
     body: 'Olá {{nome}}! Passando para confirmar seu atendimento agendado conosco. Podemos manter o horário?',
   },
   {
     id: 'tpl_retorno',
+    metaName: 'hello_world',
+    metaLang: 'en_US',
     title: 'Retorno de Atendimento',
     body: 'Olá {{nome}}! Nossa equipe já analisou sua solicitação aqui no SERENA Hub. Como podemos prosseguir?',
-  },
-  {
-    id: 'tpl_documentos',
-    title: 'Envio de Orientações',
-    body: 'Olá {{nome}}! Seguem as orientações preparatórias para o seu próximo atendimento.',
   },
 ];
 
@@ -836,6 +842,9 @@ function SerenaHubApp() {
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [templatesModalVisible, setTemplatesModalVisible] = useState(false);
   const [chatActionsModalVisible, setChatActionsModalVisible] = useState(false);
+  const [editContactModalVisible, setEditContactModalVisible] = useState(false);
+  const [editContactNameDraft, setEditContactNameDraft] = useState('');
+  const [editContactPhoneDraft, setEditContactPhoneDraft] = useState('');
   const [editingMessage, setEditingMessage] = useState<ChatMessage | null>(null);
   const [editingMessageDraft, setEditingMessageDraft] = useState('');
 
@@ -1379,6 +1388,8 @@ function SerenaHubApp() {
       body: string;
       media_label?: string;
       media_uri?: string;
+      templateName?: string;
+      templateLang?: string;
     }
   ) => {
     const isInternal = !mediaOverride && composerMode === 'internal_note';
@@ -1442,8 +1453,38 @@ function SerenaHubApp() {
 
     if (apiConnected && !isInternal) {
       try {
+        let targetConvId = selectedConversation.id;
+
+        // Garante que a conversa exista no PostgreSQL antes de disparar a mensagem
+        const ensuredConvRes = await safeFetchJson(`${apiBaseUrl}/conversations`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tenantId: activeTenant.id,
+            contactName: selectedConversation.contact_name,
+            contactWaId: selectedConversation.contact_wa_id,
+            contactAvatarUrl: selectedConversation.contact_avatar_url,
+            agentAvatarUrl: selectedConversation.agent_avatar_url,
+          }),
+        });
+
+        if (ensuredConvRes?.conversation?.id) {
+          targetConvId = ensuredConvRes.conversation.id;
+          if (targetConvId !== selectedConversation.id) {
+            const oldId = selectedConversation.id;
+            const syncedConv: Conversation = {
+              ...selectedConversation,
+              ...ensuredConvRes.conversation,
+            };
+            setSelectedConversation(syncedConv);
+            setConversations((prev) =>
+              prev.map((c) => (c.id === oldId ? syncedConv : c))
+            );
+          }
+        }
+
         const saved = await safeFetchJson(
-          `${apiBaseUrl}/conversations/${selectedConversation.id}/messages`,
+          `${apiBaseUrl}/conversations/${targetConvId}/messages`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1452,6 +1493,8 @@ function SerenaHubApp() {
               body: text,
               type: optimisticMessage.message_type,
               mediaLabel: optimisticMessage.media_label,
+              templateName: mediaOverride?.templateName,
+              templateLang: mediaOverride?.templateLang,
             }),
           }
         );
@@ -1472,7 +1515,7 @@ function SerenaHubApp() {
         setMessages((prev) =>
           prev.map((m) => (m.id === tempId ? { ...m, status: 'failed' } : m))
         );
-        showBanner('Falha no envio. Toque na mensagem para reenviar.');
+        showBanner('Falha no envio. Verifique o Token Meta ou use um Template.');
       } finally {
         setSendingMessage(false);
       }
@@ -1509,13 +1552,149 @@ function SerenaHubApp() {
     }, 1500);
   };
 
-  const openEditMessageModal = (msg: ChatMessage) => {
-    if (!isWithinEditWindow15Min(msg)) {
-      showBanner('A Meta permite editar mensagens apenas nos primeiros 15 minutos.');
+  const handleCreateConversation = async () => {
+    const cleanPhone = newContactPhone.replace(/\D/g, '');
+    if (cleanPhone.length < 10) {
+      showBanner('Informe um número de WhatsApp válido com DDI + DDD.');
       return;
     }
-    setEditingMessage(msg);
-    setEditingMessageDraft(msg.body);
+    const displayName = newContactName.trim() || `+${cleanPhone}`;
+
+    let createdFromApi: Conversation | null = null;
+    if (apiConnected) {
+      try {
+        const res = await safeFetchJson(`${apiBaseUrl}/conversations`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tenantId: activeTenant.id,
+            contactName: displayName,
+            contactWaId: cleanPhone,
+            contactAvatarUrl: newContactAvatarUrl.trim() || null,
+            agentAvatarUrl: newAgentAvatarUrl.trim() || null,
+          }),
+        });
+        if (res?.conversation?.id) {
+          createdFromApi = res.conversation;
+        }
+      } catch {
+        // Fallback local se offline
+      }
+    }
+
+    const newConv: Conversation = createdFromApi
+      ? {
+          ...createdFromApi,
+          last_message_body: 'Nova conversa iniciada',
+          unread_count: 0,
+          is_pending: true,
+        }
+      : {
+          id: Date.now(),
+          tenant_id: activeTenant.id,
+          contact_name: displayName,
+          contact_wa_id: cleanPhone,
+          contact_avatar_url: newContactAvatarUrl.trim() || null,
+          agent_avatar_url: newAgentAvatarUrl.trim() || null,
+          last_message_body: 'Nova conversa iniciada',
+          last_message_at: new Date().toISOString(),
+          unread_count: 0,
+          is_pending: true,
+        };
+
+    setConversations((prev) => [
+      newConv,
+      ...prev.filter((c) => c.id !== newConv.id && c.contact_wa_id !== cleanPhone),
+    ]);
+    setLocalMessagesMap((prev) => ({ ...prev, [newConv.id]: prev[newConv.id] || [] }));
+    setNewChatModalVisible(false);
+    setNewContactName('');
+    setNewContactPhone('');
+    setNewContactAvatarUrl('');
+    setNewAgentAvatarUrl('');
+    openConversation(newConv);
+    showBanner('Conversa e contato gravados no banco de dados!');
+  };
+
+  const handleOpenEditContactModal = () => {
+    if (!selectedConversation) return;
+    setEditContactNameDraft(selectedConversation.contact_name || '');
+    setEditContactPhoneDraft(selectedConversation.contact_wa_id || '');
+    setChatActionsModalVisible(false);
+    setEditContactModalVisible(true);
+  };
+
+  const handleSaveEditedContact = async () => {
+    if (!selectedConversation) return;
+    const cleanPhone = editContactPhoneDraft.replace(/\D/g, '');
+    if (cleanPhone.length < 10) {
+      showBanner('Informe um número de WhatsApp válido com DDI + DDD.');
+      return;
+    }
+    const cleanName = editContactNameDraft.trim() || `+${cleanPhone}`;
+
+    if (apiConnected) {
+      try {
+        await safeFetchJson(
+          `${apiBaseUrl}/conversations/${selectedConversation.id}`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              tenantId: activeTenant.id,
+              contactName: cleanName,
+              contactWaId: cleanPhone,
+            }),
+          }
+        );
+      } catch {
+        // Segue atualizando estado local
+      }
+    }
+
+    const updated: Conversation = {
+      ...selectedConversation,
+      contact_name: cleanName,
+      contact_wa_id: cleanPhone,
+    };
+
+    setSelectedConversation(updated);
+    setConversations((prev) =>
+      prev.map((c) => (c.id === updated.id ? updated : c))
+    );
+    setEditContactModalVisible(false);
+    showBanner('Dados do contato atualizados!');
+  };
+
+  const handleDeleteConversationAndContact = async (convToDelete?: Conversation | null) => {
+    const target = convToDelete || selectedConversation;
+    if (!target) return;
+
+    if (apiConnected) {
+      try {
+        await safeFetchJson(
+          `${apiBaseUrl}/conversations/${target.id}?tenantId=${encodeURIComponent(
+            String(activeTenant.id)
+          )}`,
+          { method: 'DELETE' }
+        );
+      } catch {
+        // Remove localmente mesmo se já não existir no banco
+      }
+    }
+
+    setConversations((prev) => prev.filter((c) => c.id !== target.id));
+    setLocalMessagesMap((prev) => {
+      const copy = { ...prev };
+      delete copy[target.id];
+      return copy;
+    });
+    if (selectedConversation?.id === target.id) {
+      setSelectedConversation(null);
+      setMessages([]);
+    }
+    setChatActionsModalVisible(false);
+    showBanner('Conversa e contato excluídos definitivamente.');
   };
 
   const handleSaveEditedMessage = () => {
@@ -1547,6 +1726,11 @@ function SerenaHubApp() {
     setEditingMessage(null);
     setEditingMessageDraft('');
     showBanner('Mensagem editada com sucesso!');
+  };
+
+  const openEditMessageModal = (msg: ChatMessage) => {
+    setEditingMessage(msg);
+    setEditingMessageDraft(msg.body);
   };
 
   const handlePickChatMedia = async (kind: 'image' | 'video') => {
@@ -1614,37 +1798,6 @@ function SerenaHubApp() {
     } else {
       showBanner(nextValue ? 'Marcado como Opt-out (não perturbe).' : 'Opt-out removido.');
     }
-  };
-
-  const handleCreateConversation = () => {
-    const cleanPhone = newContactPhone.replace(/\D/g, '');
-    if (cleanPhone.length < 10) {
-      showBanner('Informe um número de WhatsApp válido com DDD.');
-      return;
-    }
-    const displayName = newContactName.trim() || `+${cleanPhone}`;
-
-    const newConv: Conversation = {
-      id: Date.now(),
-      tenant_id: activeTenant.id,
-      contact_name: displayName,
-      contact_wa_id: cleanPhone,
-      contact_avatar_url: newContactAvatarUrl.trim() || null,
-      agent_avatar_url: newAgentAvatarUrl.trim() || null,
-      last_message_body: 'Nova conversa iniciada',
-      last_message_at: new Date().toISOString(),
-      unread_count: 0,
-      is_pending: true,
-    };
-
-    setConversations((prev) => [newConv, ...prev]);
-    setLocalMessagesMap((prev) => ({ ...prev, [newConv.id]: [] }));
-    setNewChatModalVisible(false);
-    setNewContactName('');
-    setNewContactPhone('');
-    setNewContactAvatarUrl('');
-    setNewAgentAvatarUrl('');
-    openConversation(newConv);
   };
 
   const openPhotoEditor = (
@@ -3186,6 +3339,13 @@ function SerenaHubApp() {
                             </Text>
                           </View>
                         ) : null}
+
+                        <TouchableOpacity
+                          onPress={() => handleDeleteConversationAndContact(item)}
+                          style={styles.cardDeleteBtn}
+                        >
+                          <Text style={styles.cardDeleteBtnText}>🗑️</Text>
+                        </TouchableOpacity>
                       </View>
                     </View>
                   </TouchableOpacity>
@@ -3768,6 +3928,8 @@ function SerenaHubApp() {
                       type: 'template',
                       body: resolvedText,
                       media_label: `Template Meta • ${tpl.title}`,
+                      templateName: tpl.metaName,
+                      templateLang: tpl.metaLang,
                     });
                   }}
                   style={styles.templateCard}
@@ -3790,7 +3952,7 @@ function SerenaHubApp() {
         <View style={styles.modalBackdrop}>
           <View style={styles.chromeModalCard}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Opções da Conversa</Text>
+              <Text style={styles.modalTitle}>Opções da Conversa & Contato</Text>
               <TouchableOpacity
                 onPress={() => setChatActionsModalVisible(false)}
                 style={styles.closeBtn}
@@ -3801,6 +3963,15 @@ function SerenaHubApp() {
 
             {selectedConversation ? (
               <>
+                <TouchableOpacity
+                  onPress={handleOpenEditContactModal}
+                  style={styles.tenantOption}
+                >
+                  <Text style={styles.modalTitle}>
+                    ✏️ Editar Nome / Telefone do Contato
+                  </Text>
+                </TouchableOpacity>
+
                 <TouchableOpacity
                   onPress={() => {
                     toggleConversationFlag('is_muted');
@@ -3834,18 +4005,77 @@ function SerenaHubApp() {
                     toggleConversationFlag('is_blocked');
                     setChatActionsModalVisible(false);
                   }}
-                  style={[styles.tenantOption, { borderColor: COLORS.danger }]}
+                  style={styles.tenantOption}
                 >
-                  <Text style={[styles.modalTitle, { color: COLORS.danger }]}>
+                  <Text style={styles.modalTitle}>
                     {selectedConversation.is_blocked
                       ? '🔓 Desbloquear Contato'
                       : '⛔ Bloquear Contato'}
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  onPress={() => handleDeleteConversationAndContact(selectedConversation)}
+                  style={[styles.tenantOption, { borderColor: COLORS.danger }]}
+                >
+                  <Text style={[styles.modalTitle, { color: COLORS.danger }]}>
+                    🗑️ Excluir Conversa e Apagar Contato
                   </Text>
                 </TouchableOpacity>
               </>
             ) : null}
           </View>
         </View>
+      </Modal>
+
+      <Modal
+        visible={editContactModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setEditContactModalVisible(false)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={styles.modalBackdrop}
+        >
+          <View style={styles.chromeModalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Editar Contato</Text>
+              <TouchableOpacity
+                onPress={() => setEditContactModalVisible(false)}
+                style={styles.closeBtn}
+              >
+                <Text style={styles.closeModalText}>Fechar</Text>
+              </TouchableOpacity>
+            </View>
+
+            <Text style={styles.fieldLabel}>Nome do Contato</Text>
+            <TextInput
+              value={editContactNameDraft}
+              onChangeText={setEditContactNameDraft}
+              placeholder="Nome do cliente"
+              placeholderTextColor={COLORS.textMuted}
+              style={styles.fieldInput}
+            />
+
+            <Text style={styles.fieldLabel}>WhatsApp com DDI + DDD</Text>
+            <TextInput
+              value={editContactPhoneDraft}
+              onChangeText={setEditContactPhoneDraft}
+              placeholder="5511999999999"
+              placeholderTextColor={COLORS.textMuted}
+              keyboardType="phone-pad"
+              style={styles.fieldInput}
+            />
+
+            <TouchableOpacity
+              onPress={handleSaveEditedContact}
+              style={[styles.darkBtn, styles.fullBtn]}
+            >
+              <Text style={styles.darkBtnText}>Salvar Alterações do Contato</Text>
+            </TouchableOpacity>
+          </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       <Modal
@@ -4853,6 +5083,17 @@ const styles = StyleSheet.create({
     color: COLORS.white,
     fontSize: 10,
     fontWeight: '800',
+  },
+  cardDeleteBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 3,
+    borderRadius: 8,
+    backgroundColor: COLORS.chromeLavender,
+    borderWidth: 1,
+    borderColor: COLORS.subtleBorder,
+  },
+  cardDeleteBtnText: {
+    fontSize: 11,
   },
   chromeEmptyCard: {
     backgroundColor: COLORS.surfaceTranslucent,

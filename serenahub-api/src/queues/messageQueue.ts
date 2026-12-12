@@ -23,6 +23,9 @@ export interface OutboundMessageJobData {
   phoneNumberId: string;
   accessToken: string;
   body: string;
+  messageType?: 'text' | 'template';
+  templateName?: string;
+  templateLang?: string;
 }
 
 export const outboundMessageQueue = new Queue<OutboundMessageJobData>('outbound-messages', {
